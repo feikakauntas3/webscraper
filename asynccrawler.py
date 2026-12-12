@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from crawl import PageData
+from crawl import PageData, extract_page_data, normalize_url
 
 
 @dataclass
@@ -24,6 +24,7 @@ class AsyncCrawler:
     Args:
         base_url: URL to start crawling from.
         max_concurrency: Maximum number of in-flight requests.
+        max_pages: Maximum number of pages to crawl. When None, crawls indefinitely.
         session: Optional injected HTTP session. When omitted, entering the
             crawler as an async context manager creates and closes one.
 
@@ -34,6 +35,7 @@ class AsyncCrawler:
 
     base_url: str
     max_concurrency: int = 5
+    max_pages: int | None = None
     session: aiohttp.ClientSession | None = None
 
     base_domain: str = field(init=False)
@@ -42,6 +44,8 @@ class AsyncCrawler:
     lock: asyncio.Lock = field(init=False)
     semaphore: asyncio.Semaphore = field(init=False)
     _owns_session: bool = field(init=False, default=False)
+    all_tasks: set = field(init=False, default_factory=set)
+    should_stop: bool = field(init=False, default=False)
 
     def __post_init__(self) -> None:
         if self.max_concurrency < 1:
@@ -49,6 +53,8 @@ class AsyncCrawler:
         self.base_domain = urlsplit(self.base_url).hostname or ""
         self.lock = asyncio.Lock()
         self.semaphore = asyncio.Semaphore(self.max_concurrency)
+        self.all_tasks = set()
+        self.should_stop = False
 
     async def __aenter__(self) -> AsyncCrawler:
         if self.session is None:
@@ -76,6 +82,10 @@ class AsyncCrawler:
         async with self.lock:
             if normalized_url in self.visited:
                 return False  # already seen, caller should skip
+            if self.max_pages is not None and len(self.visited) >= self.max_pages:
+                self.should_stop = True
+                print("Reached maximum number of pages to crawl.")
+                return False
             self.visited.add(normalized_url)
             return True  # newly added, caller should crawl it
 
@@ -114,4 +124,43 @@ class AsyncCrawler:
                 return await response.text()
         except aiohttp.ClientError as exc:
             raise RuntimeError(f"failed to fetch {url}: {exc}") from exc
+
+    async def crawl_page(self, current_url: str) -> None:
+        """Crawl current_url and its same-host links into self.page_data.
+
+        Keys are normalized URLs; the stored PageData keeps the original
+        absolute URL.
+        """
+
+        if self.should_stop:
+            return 
+
+        if urlsplit(current_url).hostname != self.base_domain:
+            print(
+                f"{current_url} and base url {self.base_url} domain names differ, stopping"
+            )
+            return  # otherwise would crawl a different domain
+
+        normalized = normalize_url(current_url)
+        if not await self.add_page_visit(normalized):
+            return  # already visited, skip it
+
+        print(f"Getting html from {current_url}:")
+        # Only the network call needs a permit, so skipped pages don't hold one.
+        async with self.semaphore:
+            html = await self.get_html(current_url)
+        # page_data is shared state, so guard the write with the same lock.
+        async with self.lock:
+            self.page_data[normalized] = extract_page_data(html, current_url)
+
+        tasks = [
+            asyncio.create_task(self.crawl_page(link))
+            for link in self.page_data[normalized]["outgoing_links"]
+        ]
+        self.all_tasks.update(tasks)
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                self.all_tasks.discard(task)
 

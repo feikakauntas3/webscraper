@@ -1,6 +1,5 @@
 from typing import TypedDict
-from urllib.parse import urljoin, urlparse, urlsplit
-import requests
+from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup, Tag
 
 
@@ -64,58 +63,21 @@ def extract_page_data(html: str, page_url: str) -> PageData:
         raise ValueError(
             f"page_url must be an absolute URL with a scheme and host, got {page_url!r}"
         )
-    return {
-        "url": page_url,
-        "heading": get_heading_from_html(html),
-        "first_paragraph": get_first_paragraph_from_html(html),
-        "outgoing_links": get_urls_from_html(html, page_url),
-        "image_urls": get_images_from_html(html, page_url),
-    }
-
-
-def get_html(url: str) -> str:
-    """Fetch a URL and return its HTML body.
-
-    Raises on HTTP errors (4xx/5xx), non-HTML content, or network failures.
-    """
     try:
-        # requests follows redirects automatically; timeout avoids hanging forever.
-        r = requests.get(
-            url,
-            headers={"User-Agent": "BootCrawler/1.0"},
-            timeout=10,
-        )
-        # Raises requests.HTTPError for any 4xx or 5xx status code.
-        r.raise_for_status()
-    except requests.RequestException as exc:
-        raise RuntimeError(f"failed to fetch {url}: {exc}") from exc
-
-    # Content-Type often looks like "text/html; charset=utf-8", so drop the
-    # parameters and compare case-insensitively.
-    content_type = r.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
-    if content_type != "text/html":
-        raise RuntimeError(f"expected text/html from {url}, got {content_type!r}")
-
-    return r.text
+        extracted = {
+            "url": page_url,
+            "heading": get_heading_from_html(html),
+            "first_paragraph": get_first_paragraph_from_html(html),
+            "outgoing_links": get_urls_from_html(html, page_url),
+            "image_urls": get_images_from_html(html, page_url),
+        }
+    except Exception as e:
+        print(f"Failed to extract from {page_url}, error: {e}")
+    return extracted
 
 
-def crawl_page(base_url: str, current_url: str, page_data: dict[str, PageData]) -> None:
-    """Crawl current_url and its same-host links, recording pages in page_data.
 
-    page_data is mutated in place and the same dict is passed to every recursive
-    call, so all calls share one record of which pages have been visited.
-    Keys are normalized URLs; the stored PageData keeps the original absolute URL.
-    """
-    if urlsplit(current_url).hostname != urlsplit(base_url).hostname:
-        print(f"{current_url} and base url {base_url} domain names differ, stopping")
-        return  # otherwise would crawl a different domain
-    normalized = normalize_url(current_url)
-    if normalized in page_data:
-        print(f"{normalized} already visited, skipping")
-        return  # means it was visited
 
-    print(f"Getting html from {current_url}:")
-    html = get_html(current_url)
-    page_data[normalized] = extract_page_data(html, current_url)
-    for r in page_data[normalized]["outgoing_links"]:
-        crawl_page(base_url, r, page_data)
+async def crawl_site_async(base_url):
+    async with AsyncCrawler(base_url, 5, None) as crawler:
+        return await crawler.crawl()

@@ -1,11 +1,11 @@
 import unittest
 from unittest.mock import patch
 
+from asynccrawler import AsyncCrawler
 from main import main
 
 from crawl import (
     PageData,
-    crawl_page,
     extract_page_data,
     get_first_paragraph_from_html,
     get_heading_from_html,
@@ -628,10 +628,10 @@ class TestExtractPageData(unittest.TestCase):
             extract_page_data("", "mailto:someone@example.com")
 
 
-class TestCrawlPage(unittest.TestCase):
-    """crawl_page mutates one shared dict of visited pages, keyed by normalized URL."""
+class TestCrawlPage(unittest.IsolatedAsyncioTestCase):
+    """Crawler.crawl_page records same-host pages once, keyed by normalized URL."""
 
-    def test_crawls_same_host_pages_once_with_absolute_urls(self):
+    async def test_crawls_same_host_pages_once_with_absolute_urls(self):
         pages = {
             "https://example.com/": (
                 '<a href="/about">About</a>'
@@ -645,14 +645,15 @@ class TestCrawlPage(unittest.TestCase):
         }
         fetched: list[str] = []
 
-        def fake_get_html(url):
+        async def fake_get_html(url):
             fetched.append(url)
             return pages[url]  # unexpected URL -> KeyError -> test fails
 
-        result: dict[str, PageData] = {}
-        with patch("crawl.get_html", side_effect=fake_get_html):
-            crawl_page("https://example.com/", "https://example.com/", result)
+        crawler = AsyncCrawler("https://example.com/")
+        with patch("asynccrawler.AsyncCrawler.get_html", side_effect=fake_get_html):
+            await crawler.crawl_page("https://example.com/")
 
+        result = crawler.page_data
         self.assertEqual(
             set(result), {"example.com", "example.com/about", "example.com/contact"}
         )
@@ -670,19 +671,27 @@ class TestCrawlPage(unittest.TestCase):
             ],
         )
 
-    def test_pre_visited_page_is_not_fetched_again(self):
-        result = {"example.com": extract_page_data("", "https://example.com/")}
-        with patch("crawl.get_html") as mock_get_html:
-            crawl_page("https://example.com/", "https://example.com/", result)
+    async def test_pre_visited_page_is_not_fetched_again(self):
+        crawler = AsyncCrawler("https://example.com/")
+        crawler.page_data["example.com"] = extract_page_data(
+            "", "https://example.com/"
+        )
+        crawler.visited.add("example.com")
+        with patch("asynccrawler.AsyncCrawler.get_html") as mock_get_html:
+            await crawler.crawl_page("https://example.com/")
         mock_get_html.assert_not_called()
-        self.assertEqual(list(result), ["example.com"])
+        self.assertEqual(list(crawler.page_data), ["example.com"])
 
+
+class TestMain(unittest.TestCase):
+    # Kept synchronous: main() calls asyncio.run(), which cannot be called from
+    # inside an already-running event loop.
     def test_main_starts_from_the_argument_url(self):
-        # main passes argv[1] as both base_url and current_url and a dict for
-        # page_data, so a URL outside the old hardcoded test host still crawls.
         with (
             patch("sys.argv", ["main.py", "https://somewhere-else.dev/"]),
-            patch("crawl.get_html", return_value="<p>No links</p>") as mock_get_html,
+            patch(
+                "asynccrawler.AsyncCrawler.get_html", return_value="<p>No links</p>"
+            ) as mock_get_html,
         ):
             main()
         mock_get_html.assert_called_once_with("https://somewhere-else.dev/")
